@@ -1,191 +1,158 @@
 ---
-name: stm32f1-debug
-description: Debug STM32F1 projects that use Keil MDK, ARM Compiler 5, Standard Peripheral Library, and the stm32f1-dev project structure. Trigger this skill when the user reports STM32F1 crashes, HardFault, no output, peripheral failure, interrupt problems, serial log anomalies, Keil build errors, ST-Link/J-Link/OpenOCD debugging, or asks for root-cause analysis. Use stm32f1-dev rules whenever debugging requires code, module, uvprojx, or compile_flags changes.
+name: stm32-debug
+description: STM32、ST-Link、SWD、STM32CubeProgrammer CLI 与示波器运行时调试技能。用于排查 HardFault、异常复位、实时任务超时、PWM/ADC 波形抖动、DMA/队列丢帧、SRAM/栈覆盖、串口扰动和外设偶发故障；建立假设驱动的 DWT 计时、停机后 SRAM 捕获、RIGOL MSO2202A-EDU USB/VISA/SCPI 原始波形采集、寄存器读取、正反向切换、真实构建/烧录/硬件证据闭环。只要用户提到“STM32 调试”“ST-Link 排查”“SWD 读内存”“HardFault”“示波器采集”“MSO2202A”“波形偶发异常”“实时路径超时”就应使用。
 ---
 
-# STM32F1 调试指南
+# STM32 ST-Link 调试规则
 
-本 Skill 专用于调试 `STM32F1 + Keil MDK + ARM Compiler 5 (AC5) + 标准外设库` 工程。它不切换到 HAL、LL、CubeMX 或 CMake 工作流。
+## 1. 适用范围
 
-## 1. 适用边界
+本技能负责 STM32 固件的运行时证据采集和根因确认，适用于：
 
-- 工程结构遵循 `stm32f1-dev`：`User/`、`APP/`、`Lib/`、`compile_flags.txt`、`User/工程名.uvprojx`。
-- 代码使用 Standard Peripheral Library，禁止把问题修复成 HAL/LL 写法。
-- 需要修改工程结构、模块、`.uvprojx` 或 `compile_flags.txt` 时，必须遵守 `stm32f1-dev` 的脚本注入、目录结构、编码规范和 Keil 编译验证规则。
-- 串口工具、Keil 调试器、ST-Link/J-Link、OpenOCD、STM32_Programmer_CLI 都是可选后端；不要强制用户安装某个串口 GUI 工具。
+- ST-Link/SWD 在线读取与 STM32CubeProgrammer CLI；
+- HardFault、BusFault、UsageFault、异常复位和栈破坏；
+- TIM/PWM、ADC/DMA、控制环、显示、串口等实时任务互相扰动；
+- 偶发波形畸变、序号跳变、队列积压、CCR 触边和孤立饱和；
+- DWT `CYCCNT` 分段计时、普通 SRAM 环形/定长捕获和停机后导出；
+- RIGOL MSO2202A-EDU 的 Windows USB/VISA/SCPI 连接、RAW 深存储导出、长窗口重复采集和仪器状态恢复；
+- 用编译期开关或单变量补丁完成正向、反向切换证明。
 
-## 2. 调试总流程
+本技能不替代芯片/工程技能。涉及具体芯片、HAL/SPL/LL、Keil/IAR/GCC 工程修改时，
+同时加载对应开发技能并服从项目 `AGENTS.md`。新建工程、选引脚或设计外设不应只用
+本技能。
 
-必须按以下顺序推进：
+## 2. 开始前必须阅读
 
-```text
-问题理解 → 工程与代码研读 → 复现/证据计划 → 选择调试手段 → 添加最小诊断 → Keil 编译验证 → 烧录/运行观察 → 根因分析 → 修复 → 再验证 → 汇报
-```
+按任务涉及的表面读取以下参考，不得凭记忆跳过：
 
-不要先改代码再问现象。不要只看报错最后一行就下结论。
+1. 所有任务先读 [安全与环境评估](references/safety-and-setup.md)。
+2. 使用 STM32CubeProgrammer CLI、读内存、导出 SRAM 或烧录时读
+   [ST-Link CLI 操作](references/stlink-cli.md)。
+3. 进行 DWT、全速捕获、故障寄存器或栈调查时读
+   [运行时捕获方法](references/runtime-capture.md)。
+4. 建立假设、做切换实验、保存日志或清理探针时读
+   [证据与清理](references/evidence-and-cleanup.md)。
+5. 使用 RIGOL MSO2202A-EDU、USB/VISA/SCPI、差分探头、RAW 波形导出或 THD
+   验收时读 [RIGOL MSO2202A-EDU USB/VISA/SCPI 采集](references/rigol-mso2202a-visa.md)。
 
-## 3. 问题理解清单
+## 3. 不可违反的安全边界
 
-开始调试前，先收集这些信息；用户已经提供的不要重复追问：
+1. **调试器连接不等于安全。** 先确认电源、母线、限流、负载、功率器件和快速断电方式。
+2. **未经用户明确要求，不烧录、不复位、不擦除。** 只读诊断优先。
+3. **不得通过 SWD 写内存绕过实体启停、保护或功率级互锁。** 需要启动输出时由用户执行正常按键/命令路径。
+4. **运行中只允许必要的小块只读。** 大块 SRAM 导出、重复扫描和低速 SWD 操作必须在安全停机后进行。
+5. **功率级武装时不得执行带 `-rst` 的命令。** Reset 会改变 PWM、GPIO 和保护状态。
+6. **不猜地址。** 每次链接后都从当次新鲜 `.map`、ELF/AXF 符号或调试信息重新取地址。
+7. **不把编译、下载、Verify 和硬件行为混为一谈。** 四类证据分别报告。
+8. **不把短窗口通过写成长期稳定。** 明确捕获点数、采样率、时间和工况。
+9. **不在仓库保存探针序列号、绝对安装路径、未脱敏内存转储或机器私有状态。**
+10. **示波器地线和探头连接属于功率安全边界。** 普通探头地夹不得跨接浮动桥臂或不同相线；线电压优先使用额定范围满足工况的差分探头。
+11. **仪器采集失败也必须恢复。** 改动时基、存储深度、触发模式或运行状态前先保存原值，并在 `finally` 中恢复后发送 `RUN`。
 
-- 芯片完整型号，如 `STM32F103C8T6`、`STM32F103RCT6`、`STM32F103ZET6`。
-- 工程路径、Keil 工程文件名、是否能打开 `.uvprojx`。
-- 现象：无法编译、无法烧录、上电无反应、HardFault、串口无输出、外设不工作、偶发异常等。
-- 复现条件：稳定复现还是偶发，最近改过哪些文件。
-- 硬件信息：开发板/最小系统、HSE 频率、供电、调试器、串口接线、外设引脚。
-- 可用工具：Keil GUI、`UV4.exe`、ST-Link/J-Link、OpenOCD、串口助手、逻辑分析仪。
+## 4. 调试工作流
 
-只有缺少“无法安全推断且会改变调试路径”的信息时才阻断等待，例如不知道工程路径、芯片型号、真实引脚或调试器类型。
+### 阶段 0：建立环境事实
 
-## 4. 工程研读范围
+读取工程说明、芯片型号、链接脚本/启动文件、构建系统和板级配置。确认：
 
-调试前必须阅读相关文件并建立调用链：
+- MCU 完整型号、Cortex-M 内核和 SRAM 分区；
+- 编译器、优化级别、FPU/ABI、工程文件和真实构建命令；
+- ST-Link 连接方式、目标电压和 SWD 频率；
+- 当前固件是否武装功率输出；
+- 串口是否被 Serial Studio、VOFA、IDE 或其他程序独占；
+- 可安全执行的小读、停机、复位和烧录边界。
 
-- `User/main.c` 和用户主循环。
-- `User/工程名.uvprojx` 中的源文件列表、IncludePath、宏定义、启动文件。
-- `compile_flags.txt` 中的 include 路径与宏定义。
-- `APP/模块名/*.c`、`APP/模块名/*.h`。
-- `Lib/Core/stm32f10x_it.c`、`stm32f10x_it.h`、`startup_stm32f10x_*.s`。
-- 涉及外设的标准库初始化代码，例如 `GPIO_Init`、`USART_Init`、`TIM_TimeBaseInit`、`EXTI_Init`、`NVIC_Init`。
+### 阶段 1：建立调试日志和假设
 
-重点核查：
-- 初始化顺序是否正确：时钟 → GPIO 复用/模式 → 外设参数 → 中断/NVIC → 使能外设。
-- `.uvprojx` 是否漏加 `.c`，`compile_flags.txt` 是否漏 include path。
-- 启动文件是否匹配芯片容量等级，例如 C8T6 常用 `startup_stm32f10x_md.s`。
-- 宏是否匹配，例如 `STM32F10X_MD`、`USE_STDPERIPH_DRIVER`。
-- ISR 名称是否与启动文件一致，例如 `USART1_IRQHandler`、`TIM3_IRQHandler`。
+在写探针前创建调试日志，记录环境、工况、待回退产物和至少三条可区分假设。
+每条假设必须写：预测观测、区别于其他假设的证据、最小切换方式和否定条件。
 
-## 5. 调试手段选择
+### 阶段 2：先取低侵入基线
 
-### 方案 A：Keil 编译日志优先
+按侵入性从低到高选择：
 
-适用：编译失败、链接失败、模块无法找到、符号未定义。
+1. 已有状态/串口遥测；
+2. ST-Link 小块 HOTPLUG 只读；
+3. SCB 故障寄存器和已有计数器；
+4. DWT 分段计时；
+5. 普通 SRAM 全速捕获；
+6. 逻辑分析仪/示波器同步触发。
 
-处理顺序：
-1. 使用 Keil CLI 或用户提供的日志读取 `build_log.txt`。
-2. 优先修复由当前修改引入的问题，例如漏 include、漏 `.c`、函数声明不一致、ISR 重名。
-3. 修改 `.uvprojx` 时优先调用 `stm32f1-dev` 绑定的 `assets/scripts/add_module.py`。
-4. 每次修复后重新编译，直到 `0 Error(s)` 或明确剩余问题不是本次修改导致。
+使用 MSO2202A-EDU 时，先完成 PnP/VISA/`*IDN?` 门禁，再做只读基线；正式 RAW
+采集必须拒收 `0` 点或仅 `1400` 屏幕点的伪深存储帧，完整方法见仪器参考。
 
-### 方案 B：串口日志
+不得一开始就加大量日志。115200 串口通常无法无损承载 kHz 级控制数据，过量遥测
+本身可能成为故障源。
 
-适用：程序能运行但行为异常、外设状态不明、时序问题、协议问题。
+### 阶段 3：建立可撤销探针
 
-要求：
-- 优先复用工程中已有 USART 模块；没有时按 `stm32f1-dev` 的模块规则创建或复用。
-- 插桩要短小，格式统一：
+- DWT 探针记录入口状态、最大值、次数和测试起点；只记录一个无状态最大值容易误判启动路径。
+- SRAM 捕获保存最小必要字段，并用固定宽度类型、结构尺寸断言和单调完成计数器。
+- DMA 捕获缓冲只能放在该芯片 DMA 可访问的 SRAM；不得默认所有 SRAM 区域都可达。
+- 把采集与分析分开：目标只搬运固定字段，停机后在主机分析。
+- 新增探针前先写入“待回退产物”清单。
 
-```c
-printf("[DBG][USART1] sr=0x%04X dr=0x%04X\r\n", USART1->SR, USART1->DR);
-printf("[ERR][KEY] exti_pending=%u tick=%lu\r\n", pending, tick_ms);
-```
+### 阶段 4：真实构建和符号核对
 
-- 不要在高频中断里大量 `printf`。ISR 中只置位标志、记录少量寄存器快照或递增计数，主循环中输出。
-- 串口引脚、波特率和占用情况必须向用户确认或明确声明默认值。
+使用项目真实工具链执行 Rebuild。只接受：
 
-### 方案 C：ST-Link/J-Link/OpenOCD 寄存器检查
+- 新鲜日志中的错误/警告汇总；
+- 本次修改模块出现在编译清单；
+- 新鲜、非空的 ELF/AXF 和 HEX/BIN；
+- 本次 map 中的捕获数组、计数器、栈和目标变量地址。
 
-适用：HardFault、死机、上电无输出、串口不可用、外设寄存器疑似配置错误。
+链接后地址变化是正常现象。任何跨构建复用的 SRAM 地址都视为无效。
 
-常用 OpenOCD 检查：
+### 阶段 5：受控硬件复现
 
-```bash
-openocd -f interface/stlink.cfg -f target/stm32f1x.cfg \
-    -c "init" -c "halt" -c "reg" -c "shutdown"
-```
+1. 烧录仅在用户明确要求且目标安全停机时执行。
+2. 复位后确认默认安全状态。
+3. 用户通过正常表面启动，运行足够覆盖故障周期。
+4. 先小读完成计数器；捕获完成后由用户正常停机。
+5. 停机后按新 map 地址导出 SRAM，必要时读两次并比较哈希。
+6. 校验结构：首尾序号、固定样本大小、范围、有限值、计数器和预期时间窗。
 
-重点读取：
-- CPU：`r0-r15`、`pc`、`lr`、`msp`、`psp`、`xPSR`。
-- RCC：时钟使能和时钟源。
-- GPIO：`CRL/CRH/IDR/ODR/BSRR`。
-- USART：`SR/DR/BRR/CR1/CR2/CR3`。
-- TIM：`CR1/PSC/ARR/CNT/SR/DIER/CCMR/CCER`。
-- EXTI/NVIC：挂起位、使能位、优先级。
+导出出现代码地址、全零、明显错位或非法序号时，先怀疑地址陈旧、结构大小不匹配、
+栈/越界覆盖或运行中读取不稳定，不得继续分析垃圾数据。
 
-读取寄存器前先确认芯片型号和目标配置，不要把 F4/L4 地址或 HAL 寄存器名套到 F1。
+### 阶段 6：根因确认
 
-### 方案 D：HardFault 定位
+只有同时满足以下条件才能称为“确认”：
 
-适用：进入 `HardFault_Handler`、PC 跑飞、上电后立即死机。
+- 运行时值与假设预测一致；
+- 可重复；
+- 关闭嫌疑因素后故障消失，恢复后故障重新出现；
+- 最小修复后原复现消失，回归测试通过。
 
-步骤：
-1. 确认 `HardFault_Handler` 是否在 `stm32f10x_it.c` 中被用户改写。
-2. 读取 `PC`、`LR`、`MSP`、`PSP`、`xPSR`。
-3. 使用 Keil 输出的 `.map`、`.axf` 或反汇编信息反查地址。
-4. 判断常见根因：
-   - 函数指针或中断向量错误。
-   - 栈溢出。
-   - 中断函数名与启动文件不匹配。
-   - 访问未初始化外设寄存器或空指针。
-   - 烧录了错误芯片容量/启动文件的工程。
+利用事件频率指纹区分慢任务，例如 100 ms 遥测、200 ms 显示刷新和固定 PWM 相位
+事件。相关性不足以代替切换证明。
 
-修复时不要只扩大栈；必须说明为什么栈会溢出或 PC 为什么跑飞。
+### 阶段 7：最小修复与红到绿
 
-## 6. 外设专项核查
+优先减少实时路径工作、拆分慢状态、复用预计算量、移出大栈对象或修正明确越界。
+性能修复必须有能区分旧/新路径的测试或硬件捕获。栈大小字符串测试只能锁定配置，
+不能替代最坏中断嵌套的栈高水位测量。
 
-### USART
+### 阶段 8：清理和最终验证
 
-- APB2/APB1 时钟是否开启：USART1 在 APB2，USART2/3 在 APB1。
-- GPIO 模式是否正确：TX 复用推挽，RX 浮空输入或上拉输入。
-- 波特率是否与串口工具一致。
-- `USART_IT_RXNE` 与 NVIC 是否同时配置。
-- `USARTx_IRQHandler` 名称是否匹配启动文件。
+按日志逐项移除 DWT、SRAM 捕获、临时字段、调试宏、主机转储和测试可执行文件。
+最终重新执行主机测试、真实目标 Rebuild、下载/Verify 和正常用户表面短时复测。
 
-### GPIO/LED
+最终工作树只允许保留：真实修复、直接回归测试和永久调试报告。用户原有文件和
+无关改动必须保留。
 
-- GPIO 时钟是否开启。
-- F1 的 CRL/CRH 配置位是否对应正确 pin。
-- 板载 LED 是否低电平点亮。
-- 引脚是否被 JTAG/SWD 或其他外设占用。
+## 5. 完成门槛
 
-### KEY/EXTI
+交付前必须具备并分别报告：
 
-- 必须使用 EXTI 捕获，不能改成主循环死轮询。
-- AFIO 时钟是否开启。
-- `GPIO_EXTILineConfig` 是否匹配端口和 pin。
-- EXTI line、IRQChannel、ISR 名称是否一致。
-- 消抖应放在主循环/定时节拍中处理，ISR 只记录事件和时间戳。
+- 根因的正反向切换证据；
+- 受影响代码的红到绿测试；
+- 目标真实构建结果与新鲜产物；
+- 下载和 Verify 结果（若执行）；
+- 匹配产品表面的硬件复测；
+- 捕获时间窗及未覆盖边界；
+- 调试探针和临时文件已清理；
+- 尚未解决的问题和下一次建议采集量。
 
-### TIM/PWM
-
-- APB1/APB2 定时器时钟是否开启。
-- PSC/ARR/CCR 计算是否符合目标频率。
-- PWM 引脚是否配置为复用推挽。
-- 中断标志是否在 ISR 中清除。
-
-### OLED/I2C 模拟
-
-- 屏幕尺寸是否为常见 128x64 SSD1306。
-- SCL/SDA 引脚是否与驱动宏一致。
-- 是否需要上拉电阻。
-- 延时函数是否已初始化。
-
-## 7. 修复规则
-
-- 修复要最小化，先解决证据指向的问题，不做无关重构。
-- 修改代码、模块或工程配置后，必须执行 Keil CLI 编译验证。
-- 如果添加新模块，必须遵守 `stm32f1-dev`：`APP/模块名/模块名.c`、`模块名.h`、调用 `add_module.py` 注入 `.uvprojx` 和 `compile_flags.txt`。
-- 不要删除用户代码或模块；确实需要删除时必须先询问。
-- 不要把标准库工程改成 HAL/LL。
-
-## 8. 汇报格式
-
-调试完成后按以下结构汇报：
-
-```text
-现象：
-证据：
-直接原因：
-根因：
-修改：
-验证：
-仍需用户确认：
-```
-
-如果无法完成硬件侧验证，要明确说明缺少的工具或设备状态，例如没有 Keil/Windows 环境、没有 ST-Link、没有串口连接。
-
-每次回复最后必须附加这句话：
-
-```text
-已按照 stm32f1-debug 处理
-```
+若没有示波器、母线采样或足够长时间窗，必须明确写“未验证”，不能用“应该稳定”
+代替证据。
